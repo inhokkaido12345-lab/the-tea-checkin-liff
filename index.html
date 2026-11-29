@@ -1151,6 +1151,11 @@
       本番ではログを最小化し、個人識別子を画面に露出しないようにします。
     */
     function appendLog(message) {
+      // customerモードでは非表示のログDOMも更新せず、描画処理を減らします。
+      // devモードの診断ログは従来通り残します。
+      if (APP_MODE !== 'dev') {
+        return;
+      }
       const currentText = debugLog.textContent === 'ログ準備中' ? '' : debugLog.textContent;
       debugLog.textContent = currentText ? currentText + '\n' + message : message;
     }
@@ -1242,6 +1247,7 @@
     */
     function jsonpRequest(url, params, timeoutMilliseconds) {
       return new Promise(function (resolve, reject) {
+        const startedAt = performance.now();
         const callbackName = 'jsonpCallback_' + Date.now() + '_' + Math.floor(Math.random() * 100000);
         const script = document.createElement('script');
         const timeoutId = setTimeout(function () {
@@ -1260,6 +1266,7 @@
 
         window[callbackName] = function (response) {
           cleanup();
+          appendLog('API ' + params.api + ' 通信時間: ' + Math.round(performance.now() - startedAt) + 'ms');
           resolve(response);
         };
 
@@ -1486,6 +1493,24 @@
         renderCouponInfo(null, true);
         appendLog('getCustomerState 失敗: ' + displayValue(error.message));
       }
+    }
+
+    /*
+      役割: 保存レスポンスのサーバー状態で表示を完了し、追加の通信を省きます。
+      設計思想: フロントで成功状態を推測せず、Code.gsが作ったstateを使います。
+      危険ポイント: 古いAPIや状態生成失敗時は、従来のgetCustomerStateへ戻します。
+      新旧のフロント/APIを別々に公開しても、段階的に更新できます。
+    */
+    async function updateCustomerStateAfterSave(response) {
+      const state = response && response.result ? response.result.state : null;
+      if (state && state.customer_code === currentCustomerCode && typeof state.can_checkin === 'boolean') {
+        currentCustomerState = state;
+        appendLog('保存レスポンスのstateを反映（追加通信なし）');
+        logCustomerState(state);
+        renderCustomerState(state);
+        return;
+      }
+      await loadCustomerStateFromApi();
     }
 
     /*
@@ -1847,7 +1872,7 @@
           useBenefitButton.hidden = true;
           benefitNote.hidden = true;
           benefitNote.textContent = '';
-          await loadCustomerStateFromApi();
+          await updateCustomerStateAfterSave(response);
           return;
         }
 
@@ -2023,7 +2048,11 @@
         appendLog('storage key 予定値: ' + getPlannedStorageKey());
 
         setModeStatus(CUSTOMER_MESSAGES.loading, 'LINE userId 取得成功');
-        await pingAppsScriptApi();
+        // 状態取得そのものが疎通確認も兼ねます。customerではpingの往復を省きます。
+        // devだけ診断用pingを並行実行し、状態取得を待たせません。
+        if (APP_MODE === 'dev') {
+          void pingAppsScriptApi();
+        }
         await loadCustomerStateFromApi();
       } catch (error) {
         showError(error);
@@ -2041,8 +2070,8 @@
       JSONPで送信し、response.ok に応じて画面表示を変えます。
 
       魔改造の入口:
-      v0.2では、チェックイン保存後に getCustomerState を再取得します。
-      サーバー側が benefit_status を決めるため、フロントは保存後に状態を読み直します。
+      保存レスポンスに含まれるサーバー状態を反映し、追加のgetCustomerState通信を省きます。
+      旧APIがstateを返さない場合だけ再取得します。benefit_statusの正本はサーバーです。
       後で、保存成功時のlocalStorage更新や特典ボタン表示をここに統合していきます。
       特典有効日数の判定はCode.gs側に残し、index.html側では行いません。
 
@@ -2112,7 +2141,7 @@
             '状態を更新しています。',
             'チェックイン保存に成功しました。'
           );
-          await loadCustomerStateFromApi();
+          await updateCustomerStateAfterSave(response);
           return;
         }
 
