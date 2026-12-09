@@ -84,6 +84,14 @@
   <title>The TEA チェックイン</title>
 
   <!--
+    役割: LIFF初期化中に保存APIと応答先への接続準備を始めます。
+    設計思想: DNS/TLS等の準備だけを先行させ、pingや保存リクエストは増やしません。
+    危険ポイント: これはブラウザへのヒントです。Apps Scriptの実行待ちをなくす保証はありません。
+  -->
+  <link rel="preconnect" href="https://script.google.com">
+  <link rel="preconnect" href="https://script.googleusercontent.com">
+
+  <!--
     役割:
     LIFF SDKを読み込むための外部scriptです。
 
@@ -93,7 +101,8 @@
     魔改造の入口:
     LIFFを使う画面では、このscriptを読み込んだ後に liff.init() を実行します。
   -->
-  <script src="https://static.line-scdn.net/liff/edge/2/sdk.js"></script>
+  <!-- deferでHTMLの表示を妨げず、初期化はSDK実行後のDOMContentLoadedまで待ちます。 -->
+  <script src="https://static.line-scdn.net/liff/edge/2/sdk.js" defer></script>
 
   <style>
     /*
@@ -543,15 +552,17 @@
         操作と説明を分けると、action-area を丸ごと隠す時に事故りにくくなります。
       -->
       <div class="action-area">
-        <div id="checkinFormArea" hidden>
+        <div id="checkinFormArea">
         <!--
           役割:
-          本日チェックイン可能な時だけ表示する入力フォームです。
+          状態確認中は入力だけを先行でき、確認後は本日チェックイン可能な時だけ表示するフォームです。
 
           一般化:
           店頭コード入力とチェックイン操作をまとめるフォームです。
           今日すでにチェックイン済みの場合は隠し、
           お客様に「まだ入力が必要なのか」と誤解させないようにします。
+          HTML段階から入力欄は表示しますが、送信ボタンはdisabledです。
+          入力の許可は保存の許可ではありません。JSエラーや通信失敗時にも送信を解禁しません。
 
           設計思想:
           チェックイン時だけ必要です。
@@ -595,7 +606,7 @@
           店頭掲示またはスタッフ案内の2桁コードを入力してください。
         </p>
 
-        <button id="checkinButton" type="button" disabled>チェックインする</button>
+        <button id="checkinButton" type="button" disabled>状態を確認中</button>
         </div>
         <!--
           役割:
@@ -610,7 +621,7 @@
           お客様が同じ情報を複数回読むことになります。
         -->
         <p id="checkinNote" class="note">
-          読み込み中です。
+          店頭の2桁コードを先に入力できます。
         </p>
         <!--
           役割:
@@ -632,6 +643,10 @@
         <p id="benefitNote" class="note" hidden>
           スタッフが画面を確認した後に押してください。対象ドリンクは1杯につき100円引きになります。
         </p>
+        <!-- 再試行は状態の読み取りだけです。通信失敗後に保存を勝手に再送しません。 -->
+        <button id="retryStateButton" type="button" class="text-button" hidden disabled>
+          状態を再確認する
+        </button>
       </div>
 
       <!--
@@ -928,6 +943,11 @@
     */
     const CUSTOMER_MESSAGES = {
       loading: '読み込み中です',
+      preparing: 'チェックインの準備中です。',
+      checkingState: '来店履歴を確認しています。',
+      earlyInput: '店頭の2桁コードを先に入力できます。',
+      savingCheckin: 'チェックインを保存しています。',
+      savingBenefit: '特典の使用を記録しています。',
       checkinAvailable: '本日のご来店分として、次回特典をお付けできます。',
       firstCheckinComplete: 'チェックインが完了しました。次回ご来店時、期限日まで対象ドリンク1杯につき100円引きです。',
       benefitEligible: '本日は対象ドリンク1杯につき100円引きです。スタッフにこの画面をお見せください。',
@@ -954,6 +974,13 @@
     */
     let currentCustomerCode = '';
     let currentCustomerState = null;
+    // 役割: 入力可否と、サーバー確認済みの操作可否を分離します。
+    // 危険ポイント: DOMのdisabledだけに頼らず、保存関数の入口でも同じ条件を確認します。
+    let isCustomerStateReady = false;
+    let isCustomerStateLoading = false;
+    let customerStateRequestSequence = 0;
+    let eventSaveInFlight = false;
+    let savingAction = '';
 
     const appRoot = document.getElementById('appRoot');
     const statusMessage = document.getElementById('statusMessage');
@@ -970,6 +997,7 @@
     const storeCodeNote = document.getElementById('storeCodeNote');
     const checkinNote = document.getElementById('checkinNote');
     const benefitNote = document.getElementById('benefitNote');
+    const retryStateButton = document.getElementById('retryStateButton');
     const privacyToggleButton = document.getElementById('privacyToggleButton');
     const privacyDetail = document.getElementById('privacyDetail');
     const debugCard = document.getElementById('debugCard');
@@ -1456,69 +1484,128 @@
     */
     async function loadCustomerStateFromApi() {
       const stateTimer = startClientTiming('state_read_flow');
+      const customerCode = currentCustomerCode;
+      const requestSequence = ++customerStateRequestSequence;
+      isCustomerStateReady = false;
       try {
-      if (!currentCustomerCode) {
-        appendLog('getCustomerState 未実行: currentCustomerCode が空です。');
-        return;
-      }
+        if (!customerCode) {
+          appendLog('getCustomerState 未実行: currentCustomerCode が空です。');
+          return false;
+        }
 
-      if (APPS_SCRIPT_API_URL === 'APPS_SCRIPT_API_URL') {
-        appendLog('getCustomerState 未実行: APPS_SCRIPT_API_URL を /exec URL に差し替えてください。');
-        return;
-      }
+        if (APPS_SCRIPT_API_URL === 'APPS_SCRIPT_API_URL') {
+          showCustomerStateFailure('Apps Script API URLが未設定です。');
+          return false;
+        }
 
-      try {
+        isCustomerStateLoading = true;
+        const pendingView = deriveCustomerViewState(null);
+        pendingView.statusMessage = CUSTOMER_MESSAGES.checkingState;
+        // 既にチェックイン済みと分かっている方に、再確認のたびコード入力を要求しません。
+        pendingView.showCheckinForm = !eventSaveInFlight && (!currentCustomerState || currentCustomerState.can_checkin === true);
+        pendingView.checkinNote = pendingView.showCheckinForm ? CUSTOMER_MESSAGES.earlyInput : '';
+        applyCustomerViewState(pendingView);
+
         appendLog('getCustomerState 開始');
         const response = await jsonpRequest(APPS_SCRIPT_API_URL, {
           api: 'getCustomerState',
           payload: JSON.stringify({
-            customer_code: currentCustomerCode
+            customer_code: customerCode
           })
         }, 10000);
+
+        // 一般化: 新しい再確認や保存が始まった後に、古い応答でUIを巻き戻しません。
+        if (requestSequence !== customerStateRequestSequence || customerCode !== currentCustomerCode) return false;
 
         appendLog('getCustomerState response.ok: ' + displayValue(response.ok));
         appendLog('getCustomerState response.message: ' + displayValue(response.message));
 
-        if (response.ok === true) {
-          currentCustomerState = response.state;
-          logCustomerState(currentCustomerState);
-          renderCustomerState(currentCustomerState);
-          return;
+        if (response.ok === true && acceptCustomerState(response.state, customerCode)) {
+          return true;
         }
 
-        applyCustomerViewState({
-          statusMessage: CUSTOMER_MESSAGES.communicationError,
-          statusDevMessage: response.message || '状態取得に失敗しました。',
-          isError: true,
-          checkinNote: '',
-          checkinDevNote: 'getCustomerState が ok:false を返しました。',
-          showCheckinForm: false,
-          enableCheckinButton: false,
-          showBenefitButton: false,
-          enableBenefitButton: false,
-          benefitNote: '',
-          viewKind: 'error'
-        });
-        renderCouponInfo(null, true);
+        showCustomerStateFailure(response.ok === true
+          ? '状態取得の応答形式またはお客様IDが一致しません。'
+          : (response.message || '状態取得の応答を確認できませんでした。'));
+        return false;
       } catch (error) {
-        applyCustomerViewState({
-          statusMessage: CUSTOMER_MESSAGES.communicationError,
-          statusDevMessage: '状態取得に失敗しました。',
-          isError: true,
-          checkinNote: '',
-          checkinDevNote: 'getCustomerState の通信またはJSONP実行に失敗しました。',
-          showCheckinForm: false,
-          enableCheckinButton: false,
-          showBenefitButton: false,
-          enableBenefitButton: false,
-          benefitNote: '',
-          viewKind: 'error'
-        });
-        renderCouponInfo(null, true);
+        if (requestSequence !== customerStateRequestSequence || customerCode !== currentCustomerCode) return false;
+        showCustomerStateFailure('状態取得に失敗しました。');
         appendLog('getCustomerState 失敗: ' + displayValue(error.message));
+        return false;
+      } finally {
+        if (requestSequence === customerStateRequestSequence) {
+          isCustomerStateLoading = false;
+          retryStateButton.disabled = !currentCustomerCode || eventSaveInFlight;
+        }
+        finishClientTiming(stateTimer, 'finished');
       }
-    
-      } finally { finishClientTiming(stateTimer, 'finished'); }
+    }
+
+    /*
+      役割: サーバーから受け取った本人の状態だけを、操作を許可できる状態として受理します。
+      設計思想: 入力中の数字は消さず、特典や日数の判定はサーバーに任せます。
+      危険ポイント: 違うお客様・不完全な応答で送信や特典使用を有効にしません。
+    */
+    function acceptCustomerState(state, customerCode) {
+      if (!state || customerCode !== currentCustomerCode || state.customer_code !== customerCode ||
+          typeof state.can_checkin !== 'boolean' || typeof state.today_benefit_used !== 'boolean') return false;
+      currentCustomerState = state;
+      isCustomerStateReady = true;
+      isCustomerStateLoading = false;
+      logCustomerState(state);
+      renderCustomerState(state);
+      return true;
+    }
+
+    function showCustomerStateFailure(devMessage) {
+      isCustomerStateReady = false;
+      applyCustomerViewState({
+        statusMessage: CUSTOMER_MESSAGES.communicationError,
+        statusDevMessage: devMessage,
+        isError: true,
+        showCheckinForm: false,
+        enableCheckinButton: false,
+        showBenefitButton: false,
+        enableBenefitButton: false,
+        checkinNote: '',
+        benefitNote: '',
+        showStateRetry: Boolean(currentCustomerCode),
+        viewKind: 'error'
+      });
+      renderCouponInfo(null, true);
+    }
+
+    /*
+      役割: 明示的な保存操作中だけ、両方の保存入口を閉じます。
+      危険ポイント: 連打・直接の関数呼び出し・古い状態応答の到着でも再送しません。
+      サーバーのLockServiceと重複防止は、これとは別に正本として維持します。
+    */
+    function canStartCustomerEvent() {
+      return Boolean(currentCustomerCode && currentCustomerState && currentCustomerState.customer_code === currentCustomerCode &&
+        isCustomerStateReady && !isCustomerStateLoading && !eventSaveInFlight);
+    }
+
+    function beginCustomerEventSave(action) {
+      eventSaveInFlight = true;
+      savingAction = action;
+      isCustomerStateReady = false;
+      isCustomerStateLoading = false;
+      customerStateRequestSequence += 1;
+      const pendingView = deriveCustomerViewState(currentCustomerState);
+      pendingView.statusMessage = action === 'checkin' ? CUSTOMER_MESSAGES.savingCheckin : CUSTOMER_MESSAGES.savingBenefit;
+      pendingView.statusDevMessage = action + ' を保存中';
+      pendingView.checkinNote = '';
+      pendingView.checkinDevNote = '';
+      applyCustomerViewState(pendingView);
+    }
+
+    function finishCustomerEventSave(finalView) {
+      eventSaveInFlight = false;
+      savingAction = '';
+      if (finalView) applyCustomerViewState(finalView);
+      else if (isCustomerStateReady) renderCustomerState(currentCustomerState);
+      retryStateButton.disabled = !currentCustomerCode || isCustomerStateLoading;
     }
 
     /*
@@ -1529,14 +1616,12 @@
     */
     async function updateCustomerStateAfterSave(response) {
       const state = response && response.result ? response.result.state : null;
-      if (state && state.customer_code === currentCustomerCode && typeof state.can_checkin === 'boolean') {
-        currentCustomerState = state;
+      customerStateRequestSequence += 1;
+      if (acceptCustomerState(state, currentCustomerCode)) {
         appendLog('保存レスポンスのstateを反映（追加通信なし）');
-        logCustomerState(state);
-        renderCustomerState(state);
-        return;
+        return true;
       }
-      await loadCustomerStateFromApi();
+      return loadCustomerStateFromApi();
     }
 
     /*
@@ -1638,12 +1723,12 @@
     function deriveCustomerViewState(state) {
       if (!state) {
         return {
-          statusMessage: CUSTOMER_MESSAGES.loading,
+          statusMessage: CUSTOMER_MESSAGES.preparing,
           statusDevMessage: 'getCustomerState の結果待ちです。',
           isError: false,
-          checkinNote: CUSTOMER_MESSAGES.loading,
-          checkinDevNote: 'サーバー状態を取得するまで操作欄は非表示にします。',
-          showCheckinForm: false,
+          checkinNote: CUSTOMER_MESSAGES.earlyInput,
+          checkinDevNote: '入力だけ先行できます。送信は本人のサーバー状態確認後です。',
+          showCheckinForm: true,
           enableCheckinButton: false,
           showBenefitButton: false,
           enableBenefitButton: false,
@@ -1767,7 +1852,9 @@
       );
 
       checkinFormArea.hidden = !safeViewState.showCheckinForm;
-      checkinButton.disabled = !safeViewState.enableCheckinButton;
+      checkinButton.disabled = !safeViewState.enableCheckinButton || !canStartCustomerEvent();
+      checkinButton.textContent = savingAction === 'checkin' ? '保存中' : (isCustomerStateReady ? 'チェックインする' : '状態を確認中');
+      storeCodeInput.disabled = eventSaveInFlight;
       setNoteElement(
         checkinNote,
         isDevMode()
@@ -1776,11 +1863,13 @@
       );
 
       useBenefitButton.hidden = !safeViewState.showBenefitButton;
-      useBenefitButton.disabled = !safeViewState.enableBenefitButton;
+      useBenefitButton.disabled = !safeViewState.enableBenefitButton || !canStartCustomerEvent();
       setNoteElement(
         benefitNote,
         safeViewState.showBenefitButton ? safeViewState.benefitNote : ''
       );
+      retryStateButton.hidden = !safeViewState.showStateRetry;
+      retryStateButton.disabled = !currentCustomerCode || isCustomerStateLoading || eventSaveInFlight;
     }
 
     /*
@@ -1831,6 +1920,10 @@
       本格運用では、別途プライバシーポリシー、店頭掲示、同意導線を整備します。
     */
     async function saveBenefitUsedToAppsScriptApi() {
+      if (!canStartCustomerEvent()) {
+        appendLog('特典使用中止: 状態確認中または保存中です。');
+        return;
+      }
       if (APPS_SCRIPT_API_URL === 'APPS_SCRIPT_API_URL') {
         setModeStatus(
           CUSTOMER_MESSAGES.communicationError,
@@ -1872,8 +1965,8 @@
         return;
       }
 
-      useBenefitButton.disabled = true;
-      setModeStatus(CUSTOMER_MESSAGES.loading, '特典使用を保存中');
+      beginCustomerEventSave('benefit_used');
+      const saveCustomerCode = currentCustomerCode;
 
       const payload = createBenefitUsedPayload(todayCheckin);
 
@@ -1890,6 +1983,7 @@
         }, 10000);
         saveOutcome = response.ok === true ? 'saved' : 'rejected';
 
+        if (saveCustomerCode !== currentCustomerCode) return;
         appendLog('benefit_used response.ok: ' + displayValue(response.ok));
         appendLog('benefit_used response.code: ' + displayValue(response.code));
         appendLog('benefit_used response.message: ' + displayValue(response.message));
@@ -1902,7 +1996,9 @@
           useBenefitButton.hidden = true;
           benefitNote.hidden = true;
           benefitNote.textContent = '';
-          await updateCustomerStateAfterSave(response);
+          if (!await updateCustomerStateAfterSave(response)) {
+            setModeStatus('この特典は使用済みです。状態を再確認してください。', '保存成功・状態取得は再確認待ち');
+          }
           return;
         }
 
@@ -1919,21 +2015,18 @@
           return;
         }
 
-        setModeStatus(
-          CUSTOMER_MESSAGES.communicationError,
-          response.message || '特典使用の保存に失敗しました。',
-          true
-        );
-        useBenefitButton.disabled = false;
+        customerStateRequestSequence += 1;
+        isCustomerStateLoading = false;
+        showCustomerStateFailure(response.message || '特典使用の保存に失敗しました。');
       } catch (error) {
-        setModeStatus(
-          CUSTOMER_MESSAGES.communicationError,
-          '特典使用の保存に失敗しました。',
-          true
-        );
+        customerStateRequestSequence += 1;
+        isCustomerStateLoading = false;
+        showCustomerStateFailure('特典使用の保存結果を確認できませんでした。');
         appendLog('API benefit_used 失敗: ' + displayValue(error.message));
-        useBenefitButton.disabled = false;
-      } finally { finishClientTiming(saveTimer, saveOutcome); }
+      } finally {
+        finishCustomerEventSave();
+        finishClientTiming(saveTimer, saveOutcome);
+      }
     }
 
     /*
@@ -1992,6 +2085,9 @@
       error.name、error.message、error.stack を出すことで切り分けしやすくします。
     */
     function showError(error) {
+      isCustomerStateReady = false;
+      isCustomerStateLoading = false;
+      customerStateRequestSequence += 1;
       applyCustomerViewState({
         statusMessage: CUSTOMER_MESSAGES.communicationError,
         statusDevMessage: 'LIFF初期化失敗',
@@ -2125,6 +2221,11 @@
       成功時や同日チェックイン済み時は、同じ操作を押し直せない状態にする思想です。
     */
     async function saveCheckinToAppsScriptApi() {
+      // 入力を先に許可しても、本人の最新状態を確認するまでは保存しません。
+      if (!canStartCustomerEvent() || !currentCustomerState || currentCustomerState.can_checkin !== true) {
+        appendLog('チェックイン中止: 状態未確認、保存中、または本日チェックイン不可です。');
+        return;
+      }
       if (!currentCustomerCode) {
         setModeStatus(
           CUSTOMER_MESSAGES.communicationError,
@@ -2149,8 +2250,8 @@
         return;
       }
 
-      checkinButton.disabled = true;
-      setModeStatus(CUSTOMER_MESSAGES.loading, '保存中');
+      beginCustomerEventSave('checkin');
+      const saveCustomerCode = currentCustomerCode;
 
       const payload = createCheckinPayload();
 
@@ -2162,6 +2263,8 @@
 
       const saveTimer = startClientTiming('checkin_save_flow');
       let saveOutcome = 'error';
+      let finalView = null;
+      let refocusStoreCode = false;
       try {
         const response = await jsonpRequest(APPS_SCRIPT_API_URL, {
           api: 'saveCheckin',
@@ -2169,6 +2272,7 @@
         }, 10000);
         saveOutcome = response.ok === true ? 'saved' : 'rejected';
 
+        if (saveCustomerCode !== currentCustomerCode) return;
         appendLog('response.ok: ' + displayValue(response.ok));
         appendLog('response.code: ' + displayValue(response.code));
         appendLog('response.message: ' + displayValue(response.message));
@@ -2183,18 +2287,20 @@
             '状態を更新しています。',
             'チェックイン保存に成功しました。'
           );
-          await updateCustomerStateAfterSave(response);
+          if (!await updateCustomerStateAfterSave(response)) {
+            setModeStatus('チェックインの保存は完了しました。状態を再確認してください。', '保存成功・状態取得は再確認待ち');
+          }
           return;
         }
 
         if (response.code === 'STORE_CODE_INVALID') {
-          setModeStatus(
-            CUSTOMER_MESSAGES.storeCodeInvalid,
-            response.message || '店舗コードが正しくありません。',
-            true
-          );
-          checkinButton.disabled = false;
-          storeCodeInput.focus();
+          // サーバーがコード不正で保存を拒否した場合だけ、そのまま再入力できます。
+          isCustomerStateReady = true;
+          finalView = deriveCustomerViewState(currentCustomerState);
+          finalView.statusMessage = CUSTOMER_MESSAGES.storeCodeInvalid;
+          finalView.statusDevMessage = response.message || '店舗コードが正しくありません。';
+          finalView.isError = true;
+          refocusStoreCode = true;
           return;
         }
 
@@ -2216,31 +2322,38 @@
           return;
         }
 
-        setModeStatus(
-          CUSTOMER_MESSAGES.communicationError,
-          response.message || '保存に失敗しました。',
-          true
-        );
-        checkinButton.disabled = false;
+        customerStateRequestSequence += 1;
+        isCustomerStateLoading = false;
+        showCustomerStateFailure(response.message || '保存結果を確認できませんでした。');
       } catch (error) {
-        setModeStatus(
-          CUSTOMER_MESSAGES.communicationError,
-          '保存に失敗しました。',
-          true
-        );
+        customerStateRequestSequence += 1;
+        isCustomerStateLoading = false;
+        showCustomerStateFailure('保存結果を確認できませんでした。');
         appendLog('API saveCheckin 失敗: ' + displayValue(error.message));
-        checkinButton.disabled = false;
-      } finally { finishClientTiming(saveTimer, saveOutcome); }
+      } finally {
+        finishCustomerEventSave(finalView);
+        // 自動focusは起動時には行わず、明示的な送信でコード不正だった場合だけ従来通り戻します。
+        if (refocusStoreCode) storeCodeInput.focus();
+        finishClientTiming(saveTimer, saveOutcome);
+      }
     }
 
     checkinButton.addEventListener('click', saveCheckinToAppsScriptApi);
     useBenefitButton.addEventListener('click', saveBenefitUsedToAppsScriptApi);
     privacyToggleButton.addEventListener('click', togglePrivacyDetail);
     storeCodeInput.addEventListener('input', normalizeStoreCodeInput);
+    retryStateButton.addEventListener('click', function () {
+      if (!isCustomerStateLoading && !eventSaveInFlight) void loadCustomerStateFromApi();
+    });
 
     applyAppMode();
     applyCustomerViewState(deriveCustomerViewState(null));
-    initializeLiffOnlyTest();
+    // defer付きSDKの実行後に一度だけ開始します。入力欄の描画・入力はそれより先行できます。
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', initializeLiffOnlyTest, { once: true });
+    } else {
+      initializeLiffOnlyTest();
+    }
   
 
 function appendTimingLog(line) {
