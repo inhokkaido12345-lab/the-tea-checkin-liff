@@ -727,7 +727,13 @@
         デバッグカードはLINE内ブラウザでコンソール代わりに使う診断装置です。
         原因調査には便利ですが、個人識別子やAPI詳細を含むため、fail-closedで隠します。
       -->
-      <section id="debugCard" class="debug-card" hidden>
+      <!-- 通常は非表示。?timing=1指定時だけ、識別子を含まない計測結果を表示します。 -->
+  <section id="timingPanel" class="debug-card" hidden>
+    <h2>通信計測</h2>
+    <pre id="timingLog" class="log"></pre>
+  </section>
+
+  <section id="debugCard" class="debug-card" hidden>
         <p id="developerModeBadge" class="developer-mode-badge" hidden>開発者モード</p>
         <h2>LIFF確認ログ</h2>
         <dl class="debug-list">
@@ -808,6 +814,12 @@
       本当のセキュリティは Code.gs 側の検証とスプレッドシート正本の履歴で守ります。
     */
     const APP_MODE = 'customer';
+
+    // 計測はこのURLだけの任意指定です。customer/devの役割や特典条件は変えません。
+    const TIMING_DIAGNOSTICS_ENABLED = APP_MODE === 'dev' || new URLSearchParams(location.search || '').get('timing') === '1';
+    const TIMING_ENTRIES = [];
+    if (TIMING_DIAGNOSTICS_ENABLED) window.CHECKIN_TIMING_REPORT = TIMING_ENTRIES;
+
     const LIFF_ID = '2010326382-0mJkoibO';
     const APPS_SCRIPT_API_URL = 'https://script.google.com/macros/s/AKfycbxhwJ2sj81NR9X9X-pNOGz6cl65BNkF1JRFHgeqpnybPnM1-N1SxnsCmv20e63UbzGp/exec';
     const CHECKIN_HISTORY_KEY = 'checkinHistory';
@@ -1247,11 +1259,12 @@
     */
     function jsonpRequest(url, params, timeoutMilliseconds) {
       return new Promise(function (resolve, reject) {
-        const startedAt = performance.now();
+        const startedAt = clientTimingNow();
         const callbackName = 'jsonpCallback_' + Date.now() + '_' + Math.floor(Math.random() * 100000);
         const script = document.createElement('script');
         const timeoutId = setTimeout(function () {
           cleanup();
+          logApiTiming(params.api, callbackName, elapsedClientMs(startedAt), null, 'timeout');
           reject(new Error('JSONPリクエストがタイムアウトしました。'));
         }, timeoutMilliseconds || 10000);
 
@@ -1266,17 +1279,26 @@
 
         window[callbackName] = function (response) {
           cleanup();
-          appendLog('API ' + params.api + ' 通信時間: ' + Math.round(performance.now() - startedAt) + 'ms');
+          const elapsed = elapsedClientMs(startedAt);
+          try { appendLog('API ' + params.api + ' 通信時間: ' + (elapsed === null ? '計測不可' : Math.round(elapsed) + 'ms')); } catch (error) {}
+          logApiTiming(params.api, callbackName, elapsed, response, response && response.ok === true ? 'ok' : 'api_error');
           resolve(response);
         };
 
-        const query = new URLSearchParams(Object.assign({}, params, {
+        const requestParams = Object.assign({}, params, {
           callback: callbackName
-        }));
+        });
+        // payload構造は変えず、dev時だけ任意の診断パラメータを足します。旧APIは従来どおり動きます。
+        if (TIMING_DIAGNOSTICS_ENABLED) {
+          requestParams.debug_timing = '1';
+          requestParams.trace_id = callbackName;
+        }
+        const query = new URLSearchParams(requestParams);
 
         script.src = url + '?' + query.toString();
         script.onerror = function () {
           cleanup();
+          logApiTiming(params.api, callbackName, elapsedClientMs(startedAt), null, 'script_error');
           reject(new Error('JSONP script の読み込みに失敗しました。'));
         };
 
@@ -1433,6 +1455,8 @@
       フロントは状態を受け取り、ボタン表示やメッセージ表示に使います。
     */
     async function loadCustomerStateFromApi() {
+      const stateTimer = startClientTiming('state_read_flow');
+      try {
       if (!currentCustomerCode) {
         appendLog('getCustomerState 未実行: currentCustomerCode が空です。');
         return;
@@ -1493,6 +1517,8 @@
         renderCouponInfo(null, true);
         appendLog('getCustomerState 失敗: ' + displayValue(error.message));
       }
+    
+      } finally { finishClientTiming(stateTimer, 'finished'); }
     }
 
     /*
@@ -1766,11 +1792,12 @@
       stateを直接DOMへ流し込まず、viewStateを経由します。
     */
     function renderCustomerState(state) {
-      renderCouponInfo(state);
-
-      const viewState = deriveCustomerViewState(state);
-
-      applyCustomerViewState(viewState);
+      // JSによるDOM反映の時間です。ブラウザの描画完了時刻を意味しません。
+      return measureClientSync('state_dom_update', function () {
+        renderCouponInfo(state);
+        const viewState = deriveCustomerViewState(state);
+        applyCustomerViewState(viewState);
+      });
     }
 
     /*
@@ -1854,11 +1881,14 @@
       appendLog('payload customer_code: ' + maskUserId(payload.customer_code));
       appendLog('payload checkin_id: ' + payload.checkin_id);
 
+      const saveTimer = startClientTiming('benefit_save_flow');
+      let saveOutcome = 'error';
       try {
         const response = await jsonpRequest(APPS_SCRIPT_API_URL, {
           api: 'saveCheckin',
           payload: JSON.stringify(payload)
         }, 10000);
+        saveOutcome = response.ok === true ? 'saved' : 'rejected';
 
         appendLog('benefit_used response.ok: ' + displayValue(response.ok));
         appendLog('benefit_used response.code: ' + displayValue(response.code));
@@ -1903,7 +1933,7 @@
         );
         appendLog('API benefit_used 失敗: ' + displayValue(error.message));
         useBenefitButton.disabled = false;
-      }
+      } finally { finishClientTiming(saveTimer, saveOutcome); }
     }
 
     /*
@@ -2002,6 +2032,9 @@
       これにより、画面側の思い込みではなく、スプレッドシート正本の状態でボタン表示を決めます。
     */
     async function initializeLiffOnlyTest() {
+      const startupTimer = startClientTiming('startup_flow');
+      let startupOutcome = 'error';
+      logPageTiming();
       try {
         setModeStatus(CUSTOMER_MESSAGES.loading, 'LIFF初期化中');
         appendLog('起動中');
@@ -2014,10 +2047,12 @@
         }
 
         appendLog('liff.init 開始');
-        await Promise.race([
-          liff.init({ liffId: LIFF_ID }),
-          timeoutAfter(8000, 'liff.init が8秒以内に完了しませんでした。')
-        ]);
+        await measureClientAsync('liff_init', function () {
+          return Promise.race([
+            liff.init({ liffId: LIFF_ID }),
+            timeoutAfter(8000, 'liff.init が8秒以内に完了しませんでした。')
+          ]);
+        });
         appendLog('liff.init 成功');
 
         showLiffEnvironment();
@@ -2029,11 +2064,12 @@
           appendLog('未ログインのため liff.login() を呼びます。');
           setModeStatus(CUSTOMER_MESSAGES.loading, 'LINEログインへ移動します');
           liff.login();
+          startupOutcome = 'login_redirect';
           return;
         }
 
         appendLog('liff.getProfile 開始');
-        const profile = await liff.getProfile();
+        const profile = await measureClientAsync('liff_get_profile', function () { return liff.getProfile(); });
 
         if (!profile.userId) {
           throw new Error('profile.userId を取得できませんでした。');
@@ -2054,8 +2090,11 @@
           void pingAppsScriptApi();
         }
         await loadCustomerStateFromApi();
+        startupOutcome = 'completed';
       } catch (error) {
         showError(error);
+      } finally {
+        finishClientTiming(startupTimer, startupOutcome);
       }
     }
 
@@ -2121,11 +2160,14 @@
       appendLog('payload benefit_status: ' + payload.benefit_status);
       appendLog('payload checkin_id: ' + payload.checkin_id);
 
+      const saveTimer = startClientTiming('checkin_save_flow');
+      let saveOutcome = 'error';
       try {
         const response = await jsonpRequest(APPS_SCRIPT_API_URL, {
           api: 'saveCheckin',
           payload: JSON.stringify(payload)
         }, 10000);
+        saveOutcome = response.ok === true ? 'saved' : 'rejected';
 
         appendLog('response.ok: ' + displayValue(response.ok));
         appendLog('response.code: ' + displayValue(response.code));
@@ -2188,7 +2230,7 @@
         );
         appendLog('API saveCheckin 失敗: ' + displayValue(error.message));
         checkinButton.disabled = false;
-      }
+      } finally { finishClientTiming(saveTimer, saveOutcome); }
     }
 
     checkinButton.addEventListener('click', saveCheckinToAppsScriptApi);
@@ -2199,6 +2241,92 @@
     applyAppMode();
     applyCustomerViewState(deriveCustomerViewState(null));
     initializeLiffOnlyTest();
-  </script>
+  
+
+function appendTimingLog(line) {
+      if (!TIMING_DIAGNOSTICS_ENABLED) return;
+      try {
+        TIMING_ENTRIES.push(line);
+        if (TIMING_ENTRIES.length > 200) TIMING_ENTRIES.splice(0, TIMING_ENTRIES.length - 200);
+        if (APP_MODE === 'dev') { appendLog(line); return; }
+        const panel = document.getElementById('timingPanel');
+        const output = document.getElementById('timingLog');
+        if (panel && output) { output.textContent = TIMING_ENTRIES.join('\n'); panel.hidden = false; }
+      } catch (error) {}
+    }
+
+function clientTimingNow() {
+      try { const value = performance.now(); return Number.isFinite(value) ? value : null; } catch (error) { return null; }
+    }
+
+function elapsedClientMs(startedAt) {
+      const endedAt = clientTimingNow();
+      return startedAt === null || endedAt === null ? null : Math.max(0, endedAt - startedAt);
+    }
+
+function startClientTiming(stage) {
+      if (!TIMING_DIAGNOSTICS_ENABLED) return null;
+      const startedAt = clientTimingNow();
+      return startedAt === null ? null : { stage: stage, startedAt: startedAt };
+    }
+
+function finishClientTiming(timer, outcome) {
+      if (!timer) return;
+      try {
+        const elapsed = elapsedClientMs(timer.startedAt);
+        if (elapsed !== null) appendTimingLog('[計測] ' + timer.stage + ': ' + Math.round(elapsed) + 'ms (' + outcome + ')');
+      } catch (error) {}
+    }
+
+async function measureClientAsync(stage, run) {
+      const timer = startClientTiming(stage);
+      let outcome = 'error';
+      try { const result = await run(); outcome = 'ok'; return result; }
+      finally { finishClientTiming(timer, outcome); }
+    }
+
+function measureClientSync(stage, run) {
+      const timer = startClientTiming(stage);
+      let outcome = 'error';
+      try { const result = run(); outcome = 'ok'; return result; }
+      finally { finishClientTiming(timer, outcome); }
+    }
+
+function logPageTiming() {
+      if (!TIMING_DIAGNOSTICS_ENABLED) return;
+      try {
+        const navigation = performance.getEntriesByType('navigation')[0];
+        const now = clientTimingNow();
+        if (navigation && now !== null) appendTimingLog('[計測] page_to_startup: ' + Math.round(Math.max(0, now - navigation.startTime)) + 'ms');
+        const sdk = performance.getEntriesByType('resource').find(function (entry) {
+          return entry.name === 'https://static.line-scdn.net/liff/edge/2/sdk.js';
+        });
+        if (sdk && Number.isFinite(sdk.duration)) appendTimingLog('[計測] sdk_resource: ' + Math.round(sdk.duration) + 'ms');
+      } catch (error) {}
+    }
+
+function logApiTiming(api, requestId, elapsed, response, outcome) {
+      if (!TIMING_DIAGNOSTICS_ENABLED || elapsed === null) return;
+      try {
+        const prefix = '[計測][' + requestId + '] ';
+        appendTimingLog(prefix + 'api.' + api + ': ' + Math.round(elapsed) + 'ms (' + outcome + ')');
+        const diagnostic = response && response.diagnostics;
+        if (!diagnostic || diagnostic.request_id !== requestId || diagnostic.api !== api ||
+            !Number.isFinite(diagnostic.total_ms) || diagnostic.total_ms < 0) {
+          appendTimingLog(prefix + 'server: 内訳なし（旧API・計測無効・応答なし）');
+          return;
+        }
+        appendTimingLog(prefix + 'server.total: ' + diagnostic.total_ms + 'ms');
+        const stages = diagnostic.stages_ms || {};
+        ['payload_parse', 'input_validation', 'lock_wait', 'spreadsheet_open', 'header_check',
+          'settings_read', 'store_code_validation', 'history_sheet_read', 'history_read_prepare',
+          'history_sort', 'duplicate_check', 'benefit_judgement', 'row_build', 'append_row', 'flush', 'state_build']
+          .forEach(function (name) {
+            if (Number.isFinite(stages[name]) && stages[name] >= 0) appendTimingLog(prefix + 'server.' + name + ': ' + stages[name] + 'ms');
+          });
+        appendTimingLog(prefix + 'outside_server_estimate: ' + Math.round(Math.max(0, elapsed - diagnostic.total_ms)) + 'ms（通信・受付前待ち等の概算）');
+      } catch (error) {}
+    }
+</script>
 </body>
 </html>
